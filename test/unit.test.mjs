@@ -459,6 +459,48 @@ test('preserves numeric height expressions and exact text heights in reads and t
 	assert.deepEqual(attoHttpStreamRequest(trigger).body, { search });
 });
 
+test('finite entry reads apply Max Items after filtering heights across addresses', async () => {
+	const first = '11'.repeat(32);
+	const second = '22'.repeat(32);
+	const entry = (publicKey, height) => JSON.stringify({
+		hash: 'AB'.repeat(32), algorithm: 'V1', publicKey, height,
+		blockType: 'RECEIVE', subjectAlgorithm: 'V1', subjectPublicKey: '33'.repeat(32),
+		previousBalance: '0', balance: '100', timestamp: 1705517157478,
+	});
+	const addresses = [first, second].map((key) => addressFromPublicKey(key).value);
+	const lines = [entry(first, '1'), entry(first, '2'), entry(first, '4'), entry(second, '3')];
+	for (const last of ['', '\n']) {
+		const context = { helpers: { httpRequest: async () => Readable.from([lines.join('\n') + last]) } };
+		const result = await executeAttoOperation(context, 'getAccountEntries', {
+			queryMode: 'manual', addresses, fromHeight: '2', toHeight: '3', maxItems: 2,
+		}, { nodeUrl: 'http://localhost' });
+		assert.deepEqual(result.map(({ address, height }) => [address, height]), [[addresses[0], '2'], [addresses[1], '3']]);
+	}
+});
+
+test('finite transaction reads filter the final line without LF using exact heights', async () => {
+	const hash = 'AB'.repeat(32);
+	const publicKey = '11'.repeat(32);
+	const transaction = {
+		block: {
+			type: 'SEND', network: 'LOCAL', version: 0, algorithm: 'V1', publicKey,
+			height: '2', balance: '900', timestamp: 1705517157478, previous: hash,
+			receiverAlgorithm: 'V1', receiverPublicKey: '22'.repeat(32), amount: '100',
+		},
+		signature: '00'.repeat(64),
+		work: '00'.repeat(8),
+	};
+	const height = '9007199254740992';
+	const body = [height, '9007199254740993'].map((value) => JSON.stringify({
+		...transaction, block: { ...transaction.block, height: value },
+	})).join('\n');
+	const context = { helpers: { httpRequest: async () => Readable.from([body]) } };
+	const result = await executeAttoOperation(context, 'getTransactions', {
+		queryMode: 'manual', addresses: addressFromPublicKey(publicKey).value, toHeight: height,
+	}, { nodeUrl: 'http://localhost' });
+	assert.deepEqual(result.map((item) => item.height), [height]);
+});
+
 test('preserves zero-padded exact height values in reads and triggers', async () => {
 	const address = addressFromPublicKey('11'.repeat(32)).value;
 	const otherAddress = addressFromPublicKey('22'.repeat(32)).value;
