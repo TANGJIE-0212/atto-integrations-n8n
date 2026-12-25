@@ -478,6 +478,26 @@ test('finite entry reads apply Max Items after filtering heights across addresse
 	}
 });
 
+test('finite reads reject invalid rows even when the block type sounds like a timeout', async () => {
+	const publicKey = '11'.repeat(32);
+	const entry = {
+		hash: 'AB'.repeat(32), algorithm: 'V1', publicKey, height: '2',
+		blockType: 'RECEIVE', subjectAlgorithm: 'V1', subjectPublicKey: '33'.repeat(32),
+		previousBalance: '0', balance: '100', timestamp: 1705517157478,
+	};
+	const invalid = JSON.stringify({ ...entry, height: '3', blockType: 'TIMEOUT' });
+	for (const last of ['', '\n']) {
+		const context = {
+			getNode: () => ({ name: 'Atto', type: 'atto', typeVersion: 1, parameters: {} }),
+			helpers: { httpRequest: async () => Readable.from([JSON.stringify(entry) + '\n', invalid + last]) },
+		};
+		await assert.rejects(executeAttoOperation(context, 'getAccountEntries', {
+			queryMode: 'manual', addresses: addressFromPublicKey(publicKey).value,
+			fromHeight: '2', toHeight: '3', maxItems: 2,
+		}, { nodeUrl: 'http://localhost' }), /Atto API stream failed/);
+	}
+});
+
 test('finite transaction reads filter the final line without LF using exact heights', async () => {
 	const hash = 'AB'.repeat(32);
 	const publicKey = '11'.repeat(32);

@@ -294,11 +294,15 @@ async function requestStream(
 		...(request.body ? { body: stringifyAttoJson(request.body) } : {}),
 	};
 	const items: IDataObject[] = [];
+	let processingRow = false;
 	function append(line: string) {
 		if (!line.trim()) return;
+		// Leave this set on failure: a validation error can quote a row value like "TIMEOUT".
+		processingRow = true;
 		const parsed = parseAttoJson(line) as IDataObject;
 		const item = project ? project(parsed) : parsed;
 		if (item !== undefined) items.push(item);
+		processingRow = false;
 	}
 	let pending = '';
 	// The HTTP helper can return an open response body before its timeout expires.
@@ -324,7 +328,7 @@ async function requestStream(
 		append(pending);
 		return items;
 	} catch (error) {
-		if (controller.signal.aborted || isExpectedStreamEnd(error)) return items;
+		if (!processingRow && (controller.signal.aborted || isExpectedStreamEnd(error))) return items;
 		throw apiError(context, error, `Atto API stream failed: ${request.method} /${request.path}`);
 	} finally {
 		deadline.abort();
