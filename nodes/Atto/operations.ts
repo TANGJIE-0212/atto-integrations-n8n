@@ -72,6 +72,7 @@ export type AttoHttpStreamRequest = {
 };
 
 const DEFAULT_STREAM_TIMEOUT_MS = 5000;
+const MAX_READ_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60000;
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 30000;
@@ -328,8 +329,15 @@ async function requestStream(
 		append(pending);
 		return items;
 	} catch (error) {
-		if (!processingRow && (controller.signal.aborted || isExpectedStreamEnd(error))) return items;
-		throw apiError(context, error, `Atto API stream failed: ${request.method} /${request.path}`);
+		if (!processingRow && controller.signal.aborted) return items;
+		const message = `Atto API stream failed: ${request.method} /${request.path}`;
+		// Node can report a truncated response as 'aborted'. Check the code before matching text.
+		if (error && typeof error === 'object' && 'code' in error && error.code === 'ECONNRESET') {
+			// Publication also uses this helper. Avoid n8n's generic advice to retry immediately.
+			throw apiError(context, { message: 'Connection reset before the stream finished (ECONNRESET)' }, message);
+		}
+		if (!processingRow && isExpectedStreamEnd(error)) return items;
+		throw apiError(context, error, message);
 	} finally {
 		deadline.abort();
 	}
@@ -422,7 +430,12 @@ function streamLimits(parameters: AttoParameters): { maxItems: number; timeoutMs
 }
 
 function readTimeoutMs(parameters: AttoParameters): number {
-	return positiveInteger(parameters.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, 'Timeout');
+	const timeoutMs = positiveInteger(parameters.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS, 'Timeout');
+	// Node schedules values above this limit as a 1ms timer.
+	if (timeoutMs > MAX_READ_TIMEOUT_MS) {
+		throw new Error(`Timeout must be at most ${MAX_READ_TIMEOUT_MS} milliseconds`);
+	}
+	return timeoutMs;
 }
 
 function heightRange(parameters: AttoParameters): { fromHeight: string; toHeight?: string } {
