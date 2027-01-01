@@ -30,6 +30,8 @@ import {
 	parseAddress,
 	parseAmount,
 	parseAttoJson,
+	streamEventOutput,
+	stringifyAttoJson,
 } from '../dist/nodes/Atto/protocol.js';
 
 test('derives the same mnemonic key and address as Atto Commons', async () => {
@@ -73,7 +75,7 @@ test('derives a private-key address without returning the secret', async () => {
 	assert.doesNotMatch(JSON.stringify(result), new RegExp(privateKeyHex));
 });
 
-test('serializes every Atto block type with hashes matching Atto Commons', () => {
+function exampleBlocks() {
 	const common = {
 		network: 'LOCAL',
 		version: 0,
@@ -84,7 +86,7 @@ test('serializes every Atto block type with hashes matching Atto Commons', () =>
 	};
 	const previous = '0AF0F63BFE4DBC588F95FC3B154DE848AA9A5DD5604BAC99AE9E21C5EA8B4F64';
 	const otherPublicKey = '0C400961629D759176F009249A33899440900ABCE275F6C5C01C6F7F37A2C59A';
-	const blocks = [
+	return [
 		{
 			...common,
 			type: 'OPEN',
@@ -119,14 +121,63 @@ test('serializes every Atto block type with hashes matching Atto Commons', () =>
 			representativePublicKey: otherPublicKey,
 		},
 	];
+}
 
+test('serializes every Atto block type with hashes matching Atto Commons', () => {
 	const expectedHashes = [
 		'0ECEF1E379CB300961966CF96DA4C95BD3AADEEED7DA109160BD3951695A37F0',
 		'729C468816C5570A9C4D51150E24EFB5F4E8C440AEB7033CC0BE3086AAF54A98',
 		'B3507515BD5399EE4788AD8396C070521BF6A767227AFF71DA679695A8FCA90C',
 		'D8BE2F658BAA4B2E96C19915225F2264FFE7A0E48D263DF716E4765E5B6EA339',
 	];
-	assert.deepEqual(blocks.map(blockHash), expectedHashes);
+	assert.deepEqual(exampleBlocks().map(blockHash), expectedHashes);
+});
+
+test('transaction lookups and trigger events expose payment details only for the relevant block type', async () => {
+	const [open, receive, send, change] = exampleBlocks();
+	// The source Send is not the previous transaction on the receiving account.
+	receive.sendHash = 'AB'.repeat(32);
+	for (const block of [open, receive, send, change]) {
+		const hash = blockHash(block);
+		const transaction = { block, signature: '00'.repeat(64), work: '00'.repeat(8) };
+		const expected = {
+			hash,
+			address: addressFromPublicKey(block.publicKey).value,
+			height: block.height ?? '1',
+			...(block.sendHash ? { sendHash: block.sendHash } : {}),
+			...(block.type === 'SEND' ? {
+				destinationAddress: addressFromPublicKey(send.receiverPublicKey).value,
+				amount: { raw: '1000000000', atto: '1' },
+			} : {}),
+		};
+		const context = { helpers: { httpRequest: async () => JSON.stringify(transaction) } };
+		const result = await executeAttoOperation(context, 'getTransactions', {
+			queryMode: 'hash', hash,
+		}, { nodeUrl: 'http://localhost' });
+		assert.deepEqual(result, [expected]);
+		assert.deepEqual(streamEventOutput('transaction', transaction), expected);
+	}
+});
+
+test('a transaction stream preserves the exact Send amount and destination for each row', async () => {
+	const [, , send] = exampleBlocks();
+	send.balance = '9007199254740994';
+	const second = {
+		...send, height: '3', previous: blockHash(send), receiverPublicKey: '22'.repeat(32),
+		amount: '9007199254740993', balance: '1',
+	};
+	const lines = [send, second].map((block) =>
+		stringifyAttoJson({ block, signature: '00'.repeat(64), work: '00'.repeat(8) }),
+	);
+	const context = { helpers: { httpRequest: async () => Readable.from([lines.join('\n')]) } };
+	const rows = await executeAttoOperation(context, 'getTransactions', {
+		queryMode: 'all', maxItems: 2,
+	}, { nodeUrl: 'http://localhost' });
+	assert.deepEqual(rows.map((row) => row.destinationAddress), [
+		addressFromPublicKey(send.receiverPublicKey).value,
+		addressFromPublicKey(second.receiverPublicKey).value,
+	]);
+	assert.deepEqual(rows[1].amount, { raw: '9007199254740993', atto: '9007199.254740993' });
 });
 
 test('preserves protocol-sized integers while parsing API JSON', () => {
@@ -310,6 +361,7 @@ test('a receive reports the representative that is actually in effect', async ()
 			representativeAddress: input, inputItem: { receivable },
 		}, credentials);
 		assert.equal(result.representativeAddress, expected);
+		assert.equal(result.sendHash, receivable.hash);
 	}
 });
 
@@ -344,21 +396,47 @@ test('transaction hash lookups pass the configured timeout to n8n', async () => 
 	assert.equal(result[0].height, '2');
 });
 
+const streamEntry = {
+	hash: 'AB'.repeat(32), algorithm: 'V1', publicKey: '11'.repeat(32), height: '1',
+	blockType: 'OPEN', subjectAlgorithm: 'V1', subjectPublicKey: '22'.repeat(32),
+	previousBalance: '0', balance: '100', timestamp: 1705517157478,
+};
+
+test('a reset during a finite read is not an empty or partial success', async (t) => {
+	for (const queryMode of ['hash', 'all']) {
+		await t.test(queryMode, async () => {
+			const context = {
+				getNode: () => ({ name: 'Atto', type: '@attocash/n8n-nodes-atto.atto', typeVersion: 1, parameters: {} }),
+				helpers: {
+					httpRequest: async function* ({ abortSignal }) {
+						if (queryMode === 'all') yield `${JSON.stringify(streamEntry)}\n`;
+						yield '{"hash":"';
+						assert.equal(abortSignal.aborted, false);
+						throw Object.assign(new Error('aborted'), { code: 'ECONNRESET' });
+					},
+				},
+			};
+			await assert.rejects(executeAttoOperation(context, 'getAccountEntries', {
+				queryMode, hash: streamEntry.hash, maxItems: 3,
+			}, { nodeUrl: 'http://localhost' }), {
+				name: 'NodeApiError',
+				message: /Atto API stream failed: GET \/accounts\/entries\//,
+				description: /ECONNRESET/,
+			});
+		});
+	}
+});
+
 test('a finite read stops at its deadline and keeps entries collected so far', async () => {
-	const entry = {
-		hash: 'AB'.repeat(32), algorithm: 'V1', publicKey: '11'.repeat(32), height: '1',
-		blockType: 'OPEN', subjectAlgorithm: 'V1', subjectPublicKey: '22'.repeat(32),
-		previousBalance: '0', balance: '100', timestamp: 1705517157478,
-	};
 	let streamSignal;
 	const context = {
 		helpers: {
 			// Model a helper that returns immediately once the response headers arrive.
 			httpRequest: async function* ({ abortSignal }) {
 				streamSignal = abortSignal;
-				yield `${JSON.stringify(entry)}\n`;
+				yield `${JSON.stringify(streamEntry)}\n`;
 				await delay(300, undefined, { signal: abortSignal });
-				yield `${JSON.stringify({ ...entry, hash: 'CD'.repeat(32), height: '2' })}\n`;
+				yield `${JSON.stringify({ ...streamEntry, hash: 'CD'.repeat(32), height: '2' })}\n`;
 			},
 		},
 	};
@@ -367,6 +445,29 @@ test('a finite read stops at its deadline and keeps entries collected so far', a
 	}, { nodeUrl: 'http://localhost' });
 	assert.equal(streamSignal.aborted, true);
 	assert.deepEqual(result.map((item) => item.height), ['1']);
+});
+
+test('finite reads reject timeouts above the Node timer limit before sending a request', async () => {
+	const maximumTimeout = 2_147_483_647;
+	const requests = [];
+	const context = {
+		helpers: {
+			httpRequest: async function* (options) {
+				requests.push(options);
+			},
+		},
+	};
+	const credentials = { nodeUrl: 'http://localhost' };
+
+	await assert.rejects(executeAttoOperation(context, 'getAccountEntries', {
+		queryMode: 'all', timeoutMs: maximumTimeout + 1,
+	}, credentials), /Timeout must be at most 2147483647 milliseconds/);
+	assert.equal(requests.length, 0);
+
+	assert.deepEqual(await executeAttoOperation(context, 'getAccountEntries', {
+		queryMode: 'all', timeoutMs: maximumTimeout,
+	}, credentials), []);
+	assert.equal(requests[0].timeout, maximumTimeout);
 });
 
 const receivableMinimumCases = [
@@ -457,6 +558,62 @@ test('preserves numeric height expressions and exact text heights in reads and t
 	assert.deepEqual(JSON.parse(requests[1].body), { search });
 	const trigger = await attoStreamRequest('accountEntry', multiAddress, credentials);
 	assert.deepEqual(attoHttpStreamRequest(trigger).body, { search });
+});
+
+test('manual stream address aliases use one canonical range per address', async () => {
+	const first = addressFromPublicKey('11'.repeat(32));
+	const second = addressFromPublicKey('22'.repeat(32));
+	const credentials = { nodeUrl: 'http://localhost' };
+	const aliases = `${first.value}, ${first.path.toUpperCase()}\n${second.value}\n${first.value.toUpperCase()}`;
+	const params = { queryMode: 'manual', addressSource: 'manual', addresses: aliases, fromHeight: '1', toHeight: '2', maxItems: 2 };
+	const expectedSearch = [first, second].map(({ value: address }) => ({ address, fromHeight: '1', toHeight: '2' }));
+	for (const [operation, event, endpoint] of [
+		['getTransactions', 'transaction', '/accounts/transactions/stream'],
+		['getAccountEntries', 'accountEntry', '/accounts/entries/stream'],
+	]) {
+		const requests = [];
+		const context = { helpers: { httpRequest: async (request) => {
+			requests.push(request);
+			return Readable.from([]);
+		} } };
+		await executeAttoOperation(context, operation, params, credentials);
+		assert.equal(requests.length, 1);
+		assert.equal(requests[0].method, 'POST');
+		assert.equal(new URL(requests[0].url).pathname, endpoint);
+		assert.deepEqual(JSON.parse(requests[0].body), { search: expectedSearch });
+		const request = attoHttpStreamRequest(await attoStreamRequest(event, params, credentials));
+		assert.equal(request.method, 'POST');
+		assert.deepEqual(request.body, { search: expectedSearch });
+		const single = attoHttpStreamRequest(await attoStreamRequest(event, {
+			...params, addresses: [first.value, first.path.toUpperCase(), first.value],
+		}, credentials));
+		assert.equal(single.method, 'GET');
+		assert.match(single.path, new RegExp(`^accounts/${first.publicKey}/`));
+	}
+	for (const event of ['account', 'receivable']) {
+		const request = attoHttpStreamRequest(await attoStreamRequest(event, params, credentials));
+		assert.deepEqual(request.body, { addresses: [first.value, second.value] });
+	}
+	await assert.rejects(() => attoStreamRequest('accountEntry', { ...params, addresses: `${first.value},invalid-address` }, credentials));
+});
+
+test('duplicate aliases cannot exhaust an account-entry read before the next account', async () => {
+	const first = addressFromPublicKey('11'.repeat(32));
+	const second = addressFromPublicKey('22'.repeat(32));
+	const entry = { algorithm: 'V1', height: '1', blockType: 'OPEN', subjectAlgorithm: 'V1', subjectPublicKey: '33'.repeat(32), previousBalance: '0', balance: '100', timestamp: 1705517157478 };
+	const context = { helpers: { httpRequest: async ({ body }) => {
+		// The upstream node creates one independent history stream per requested range.
+		// Model one row per range so duplicate ranges consume the finite result budget.
+		const rows = JSON.parse(body).search.map(({ address }) => {
+			const publicKey = parseAddress(address).publicKey;
+			return `${JSON.stringify({ ...entry, publicKey, hash: publicKey })}\n`;
+		});
+		return Readable.from(rows);
+	} } };
+	const rows = await executeAttoOperation(context, 'getAccountEntries', {
+		queryMode: 'manual', addresses: `${first.value}, ${first.path}\n${second.value}`, maxItems: 2, timeoutMs: 1000,
+	}, { nodeUrl: 'http://localhost' });
+	assert.deepEqual(rows.map(({ address }) => address), [first.value, second.value]);
 });
 
 test('preserves zero-padded exact height values in reads and triggers', async () => {
@@ -692,6 +849,75 @@ test('node descriptions keep triggers out of AI tools without raw-output or poll
 	assert.equal(trigger.description.polling, undefined);
 	assert.equal(pollTimes, undefined);
 	assert.equal(typeof trigger.trigger, 'function');
+});
+
+test('stream reads evaluate only the filters selected for each input item', async () => {
+	const atto = new Atto();
+	const address = addressFromPublicKey('11'.repeat(32)).value;
+	for (const [resource, operation, path] of [
+		['transaction', 'getTransactions', '/transactions/stream'],
+		['accountEntry', 'getAccountEntries', '/accounts/entries/stream'],
+	]) {
+		const node = {
+			id: 'read', name: 'Atto', type: atto.description.name, typeVersion: 1, position: [0, 0],
+			parameters: {
+				resource, operation, queryMode: '={{ $json.mode }}',
+				addresses: address, fromHeight: '7', hash: '={{ $("Missing").first().json.hash }}',
+			},
+		};
+		const workflow = new Workflow({
+			nodes: [node], connections: {}, active: false, nodeTypes: { getByNameAndVersion: () => atto },
+		});
+		const items = ['all', 'manual', 'hash'].map((mode) => ({ json: { mode } }));
+		const urls = [];
+		const [output] = await atto.execute.call({
+			getInputData: () => items,
+			getNode: () => node,
+			getCredentials: async () => ({ nodeUrl: 'https://node.example' }),
+			getNodeParameter: (name, index, fallback) => workflow.expression.getParameterValue(
+				node.parameters[name] ?? fallback, null, 0, index, node.name, items, 'manual', {},
+			),
+			continueOnFail: () => true,
+			helpers: {
+				httpRequest: async ({ url }) => {
+					urls.push(new URL(url));
+					return Readable.from([]);
+				},
+			},
+		});
+		assert.equal(urls.length, 2);
+		assert.equal(urls[0].pathname, path);
+		assert.equal(urls[1].searchParams.get('fromHeight'), '7');
+		assert.equal(output.length, 1);
+		assert.deepEqual(output[0].pairedItem, { item: 2 });
+		assert.match(output[0].json.error, /Referenced node doesn't exist/);
+	}
+});
+
+test('a credentials-based receivable lookup ignores the manual address expression', async () => {
+	const atto = new Atto();
+	const params = { resource: 'receivable', operation: 'getReceivables', addressSource: 'credentials' };
+	const requests = [];
+	await atto.execute.call({
+		getInputData: () => [{ json: {} }],
+		getNode: () => ({ name: 'Atto', type: atto.description.name, typeVersion: 1, parameters: params }),
+		getCredentials: async () => ({
+			nodeUrl: 'https://node.example', walletMaterialType: 'mnemonic', walletSecret: (await AttoMnemonic.generate()).phrase,
+		}),
+		getNodeParameter: (name, _index, fallback) => {
+			assert.notEqual(name, 'addresses');
+			return params[name] ?? fallback;
+		},
+		continueOnFail: () => false,
+		helpers: {
+			httpRequest: async ({ body }) => {
+				requests.push(JSON.parse(body));
+				return Readable.from([]);
+			},
+		},
+	});
+	assert.equal(requests.length, 1);
+	assert.match(requests[0].addresses[0], /^atto:\/\//);
 });
 
 test('trigger uses only the parameters of the resolved stream mode', async () => {
